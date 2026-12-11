@@ -322,5 +322,6 @@ describe('random command sequences', () => {
     // Guard against a vacuous property: the random commands must reach the interesting paths.
     // Typical counts per run are in the hundreds; 20 is a floor that will not flake.
     for (const [path, count] of Object.entries(seen)) expect(count, path).toBeGreaterThan(20);
-  });
+    // 1,500 runs take about 4 s on a Mac and longer on CI's machines, past the default 5 s.
+  }, 60_000);
 });
