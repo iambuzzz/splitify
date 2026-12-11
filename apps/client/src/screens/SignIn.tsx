@@ -275,15 +275,17 @@ export function SignIn() {
   );
 }
 
-/** Whether Google sign-in is set up here and switched on in Supabase (the button stays hidden until it is). */
+/** Whether to offer Google sign-in: at once when it's set up here, and taken away only if Supabase says it's switched off. */
 function useGoogleEnabled(): boolean {
-  const [on, setOn] = useState(false);
+  const [on, setOn] = useState(() => googleConfigured() && !!config.supabaseUrl && !!config.supabaseKey);
   useEffect(() => {
     if (!googleConfigured() || !config.supabaseUrl || !config.supabaseKey) return;
     let live = true;
     fetch(`${config.supabaseUrl.replace(/\/$/, '')}/auth/v1/settings`, { headers: { apikey: config.supabaseKey } })
       .then((r) => (r.ok ? r.json() : null))
-      .then((s: { external?: { google?: boolean } } | null) => live && setOn(!!s?.external?.google))
+      .then((s: { external?: { google?: boolean } } | null) => {
+        if (live && s?.external?.google === false) setOn(false);
+      })
       .catch(() => {});
     return () => {
       live = false;
