@@ -44,7 +44,7 @@ export default function WithMember() {
   const closed = groupPhase(state, group.id) === 'closed';
   const shared = groupExpenses(state, group.id).filter((e) => {
     const v = current(e);
-    const people = new Set([e.payer, ...(sharesFor(v.total, v.split, e.id) ?? []).map((s) => s.memberId)]);
+    const people = new Set([...e.payers.map((p) => p.memberId), ...(sharesFor(v.total, v.split, e.id) ?? []).map((s) => s.memberId)]);
     return people.has(ME) && people.has(other.id);
   });
   const myLast = thread.filter((m) => m.by === ME).at(-1);

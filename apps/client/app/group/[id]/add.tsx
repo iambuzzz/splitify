@@ -1,16 +1,16 @@
 import { Feather } from '@expo/vector-icons';
 import { parseAmount } from '@app/money';
 import { router, useLocalSearchParams } from 'expo-router';
-import { useState } from 'react';
+import { type ComponentRef, useRef, useState } from 'react';
 import { Platform, Pressable, TextInput, View } from 'react-native';
-import { ME, type Action, type ExpenseIcon, type SplitSpec, current, groupPhase, inr, memberName, parsePercent, parseShares, percentText, sharesFor, splitWords } from '../../../src/data/model';
+import { ME, type Action, type ExpenseIcon, type SplitSpec, current, groupPhase, inr, memberName, paidFrom, parsePercent, payerAmounts, payersAt, percentText, sharesFor, splitWords } from '../../../src/data/model';
 import { uuidv7 } from '../../../src/data/ids';
 import { useStore } from '../../../src/data/StoreProvider';
 import { useTheme } from '../../../src/theme/ThemeProvider';
 import { Header } from '../../../src/ui/Header';
 import { Finished, Missing } from '../../../src/ui/Missing';
 import { type PickedReceipt, ReceiptPicker } from '../../../src/ui/Receipts';
-import { Avatar, Button, Card, Chip, Divider, Field, Label, Screen, T, fitSize, noOutline, styles, useWide } from '../../../src/ui/kit';
+import { Avatar, Button, Card, Chip, Field, Label, Screen, T, fitSize, noOutline, styles, useWide } from '../../../src/ui/kit';
 
 function guessIcon(title: string): ExpenseIcon {
   const t = title.toLowerCase();
@@ -80,9 +80,19 @@ function ExpenseForm() {
   const receipt = theme.family === 'receipt';
   const old = v?.split;
 
+  const amountInput = useRef<ComponentRef<typeof TextInput>>(null);
   const [amount, setAmount] = useState(v ? plainRupees(v.total) : '');
   const [title, setTitle] = useState(existing?.title ?? '');
-  const [payer, setPayer] = useState(existing?.payer ?? ME);
+  // Who paid: one person, or several with an amount each (empty = an equal part of what's left).
+  const [several, setSeveral] = useState((existing?.payers.length ?? 1) > 1);
+  const [paying, setPaying] = useState<string[]>(existing?.payers.map((p) => p.memberId) ?? [ME]);
+  const [paidText, setPaidText] = useState<Record<string, string>>(() => {
+    if (!existing || existing.payers.length < 2) return {};
+    // Paid equally: leave the amounts empty, so they follow the total when it changes.
+    const equal = paidFrom(v!.total, paying, {}, existing.id).payers;
+    if (equal && existing.payers.every((p) => equal.some((q) => q.memberId === p.memberId && q.amount === p.amount))) return {};
+    return Object.fromEntries(existing.payers.map((p) => [p.memberId, plainRupees(p.amount)]));
+  });
   const [method, setMethod] = useState<Method>(old?.method ?? 'equal');
   // Each way of splitting keeps its own inputs, so switching back and forth doesn't lose what was typed.
   const [included, setIncluded] = useState<string[]>(
@@ -110,6 +120,25 @@ function ExpenseForm() {
   } catch {
     amountError = 'Enter an amount like 1200 or 1200.50';
   }
+
+  const paid = paidFrom(total, paying, paidText, existing?.id ?? 'new');
+  // Someone who paid may have left the group since; they stay on the list.
+  const canPay = [...members, ...(existing?.payers ?? []).map((p) => p.memberId).filter((m) => !members.includes(m))];
+  const tapPayer = (m: string) => {
+    if (!several) return setPaying([m]);
+    if (!paying.includes(m)) return setPaying(canPay.filter((x) => x === m || paying.includes(x)));
+    setPaying(paying.filter((x) => x !== m));
+    setPaidText(Object.fromEntries(Object.entries(paidText).filter(([x]) => x !== m)));
+  };
+  const toggleSeveral = () => {
+    // Back to one person: whoever paid most (me, if it's equal).
+    if (several) {
+      const most = [...(paid.payers ?? [])].sort((a, b) => (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : Number(b.memberId === ME) - Number(a.memberId === ME)))[0];
+      setPaying([most?.memberId ?? paying[0] ?? ME]);
+      setPaidText({});
+    }
+    setSeveral(!several);
+  };
 
   // The split as the API will get it, plus what's still off when it doesn't add up yet.
   let spec: SplitSpec | null = null;
@@ -144,7 +173,7 @@ function ExpenseForm() {
   const preview = total && total > 0n && spec ? sharesFor(total, spec, existing?.id ?? 'new') : null;
   const shareOf = (m: string) => preview?.find((s) => s.memberId === m)?.amount ?? 0n;
   const valid =
-    !saving && total !== null && total > 0n && preview !== null && (mode !== 'add' || title.trim() !== '') && (mode !== 'suggest' || reason.trim() !== '');
+    !saving && total !== null && total > 0n && preview !== null && (mode === 'suggest' || paid.payers !== null) && (mode !== 'add' || title.trim() !== '') && (mode !== 'suggest' || reason.trim() !== '');
 
   /** Who is in the split right now, to start another way of splitting from. */
   const inNow = () => {
@@ -178,10 +207,11 @@ function ExpenseForm() {
 
   const save = async () => {
     if (!valid || total === null || !spec) return;
+    const payers = paid.payers ?? [];
     const expenseId = existing?.id ?? uuidv7();
     let action: Action;
-    if (mode === 'add') action = { type: 'add_expense', id: expenseId, groupId: group.id, title: title.trim(), icon: guessIcon(title), total, payer, split: spec };
-    else if (mode === 'edit') action = { type: 'edit_expense', id: expenseId, title: title.trim() || existing!.title, total, payer, split: spec };
+    if (mode === 'add') action = { type: 'add_expense', id: expenseId, groupId: group.id, title: title.trim(), icon: guessIcon(title), total, payers, split: spec };
+    else if (mode === 'edit') action = { type: 'edit_expense', id: expenseId, title: title.trim() || existing!.title, total, payers, split: spec };
     else action = { type: 'suggest', id: expenseId, total, split: spec, reason: reason.trim() };
     if (!photos.length) {
       dispatch(action);
@@ -214,15 +244,6 @@ function ExpenseForm() {
     router.replace(`/group/${group.id}/expense/${expenseId}${q ? `?${q}` : ''}`);
   };
 
-  const useKeypad = receipt && !wide;
-  const press = (k: string) => {
-    if (k === 'del') return setAmount(amount.slice(0, -1));
-    if (k === '.' && amount.includes('.')) return;
-    if (k === '.' && amount === '') return setAmount('0.');
-    if (amount.includes('.') && amount.split('.')[1]!.length >= 2) return;
-    setAmount(amount + k);
-  };
-
   return (
     <Screen maxWidth={560} footer={<Button title={saving ? (photos.length ? 'Saving and adding the bill…' : 'Saving…') : mode === 'suggest' ? 'Send suggestion' : receipt ? 'Save bill' : 'Save'} disabled={!valid} onPress={save} />}>
       <Header
@@ -232,28 +253,24 @@ function ExpenseForm() {
 
       <View style={{ alignItems: 'center', gap: 6 }}>
         {!receipt ? <Label>How much?</Label> : null}
-        {useKeypad ? (
-          <T size={fitSize(amount, 60, 7)} weight="heavy" numberOfLines={1} style={{ letterSpacing: -3 }} color={amount ? theme.c.text : theme.c.muted}>
-            ₹{amount ? Number(amount.split('.')[0]).toLocaleString('en-IN') + (amount.includes('.') ? `.${amount.split('.')[1]}` : '') : '0'}
+        {/* Tapping anywhere around the amount starts typing it, not only the narrow field itself. */}
+        <Pressable accessible={false} tabIndex={-1} onPress={() => amountInput.current?.focus()} style={[styles.row, { gap: 4, alignSelf: 'stretch', justifyContent: 'center' }]}>
+          <T size={34} weight="bold" color={theme.c.muted}>
+            ₹
           </T>
-        ) : (
-          <View style={[styles.row, { gap: 4 }]}>
-            <T size={34} weight="bold" color={theme.c.muted}>
-              ₹
-            </T>
-            <TextInput
-              accessibilityLabel="Amount in rupees"
-              value={amount}
-              onChangeText={setAmount}
-              placeholder="0"
-              placeholderTextColor={theme.c.muted}
-              keyboardType="decimal-pad"
-              autoFocus={mode === 'add'}
-              onSubmitEditing={save}
-              style={[{ width: Math.min(300, Math.max(1, amount.length) * fitSize(amount, 54, 6) * 0.62 + 12), fontSize: fitSize(amount, 54, 6), fontFamily: theme.f.heavy, color: theme.c.text, letterSpacing: -2, padding: 0 }, noOutline]}
-            />
-          </View>
-        )}
+          <TextInput
+            ref={amountInput}
+            accessibilityLabel="Amount in rupees"
+            value={amount}
+            onChangeText={setAmount}
+            placeholder="0"
+            placeholderTextColor={theme.c.muted}
+            keyboardType="decimal-pad"
+            autoFocus={mode === 'add'}
+            onSubmitEditing={save}
+            style={[{ width: Math.min(300, Math.max(1, amount.length) * fitSize(amount, 54, 6) * 0.62 + 12), fontSize: fitSize(amount, 54, 6), fontFamily: theme.f.heavy, color: theme.c.text, letterSpacing: -2, padding: 0 }, noOutline]}
+          />
+        </Pressable>
         {mode !== 'add' && v ? (
           <T size={13} color={theme.c.muted} mono={receipt}>
             {`Now ${inr(v.total)} · split ${splitWords(v.split)}`}
@@ -295,10 +312,72 @@ function ExpenseForm() {
         <View style={{ gap: 10 }}>
           <Label>Paid by</Label>
           <View style={[styles.row, { flexWrap: 'wrap', gap: 8 }]}>
-            {members.map((m) => (
-              <Chip key={m} label={name(m)} on={payer === m} onPress={() => setPayer(m)} />
+            {canPay.map((m) => (
+              <Chip key={m} label={name(m)} on={paying.includes(m)} onPress={() => tapPayer(m)} />
             ))}
+            {canPay.length > 1 ? (
+              <Pressable
+                accessibilityRole="switch"
+                accessibilityLabel="Several people paid"
+                aria-checked={several}
+                onPress={toggleSeveral}
+                style={[styles.row, { height: 38, gap: 6, paddingHorizontal: 10 }]}
+              >
+                <Feather name={several ? 'user' : 'users'} size={15} color={theme.c.get} />
+                <T size={14} weight="bold" color={theme.c.get}>
+                  {several ? 'Just one person' : 'Several people'}
+                </T>
+              </Pressable>
+            ) : null}
           </View>
+          {several && paying.length === 1 ? (
+            <T size={13} color={theme.c.muted}>
+              Tap everyone who paid part of this bill.
+            </T>
+          ) : null}
+          {several && paying.length > 1 ? (
+            <>
+              <Card style={{ gap: 0 }} padded={false}>
+                {paying.map((m, i) => (
+                  <View key={m} style={[styles.row, { padding: 12, gap: 10, borderTopWidth: i ? 1 : 0, borderColor: theme.c.border }]}>
+                    <Avatar name={memberName(state, m)} size={36} />
+                    <T size={15} weight="bold" mono={receipt} numberOfLines={1} style={{ flex: 1 }}>
+                      {`${name(m)} paid`}
+                    </T>
+                    <NumberBox
+                      label={`What ${m === ME ? 'you' : name(m)} paid, in rupees`}
+                      value={paidText[m] ?? ''}
+                      onChange={(t) => setPaidText({ ...paidText, [m]: t })}
+                      placeholder={paid.payers ? plainRupees(paid.payers.find((p) => p.memberId === m)?.amount ?? 0n) : '0'}
+                      prefix="₹"
+                    />
+                  </View>
+                ))}
+              </Card>
+              <T size={13} color={theme.c.muted} style={{ textAlign: 'center' }}>
+                Empty boxes share what’s left equally.
+              </T>
+            </>
+          ) : null}
+          {several && total && paid.payers && paying.length > 1 ? (
+            <View style={[styles.row, { gap: 6, justifyContent: 'center' }]}>
+              <Feather name="check" size={14} color={theme.c.get} />
+              <T size={13} weight="semibold" color={theme.c.get} mono={receipt} style={{ flexShrink: 1 }}>
+                {`${payerAmounts(paid.payers, name)} = ${inr(total)}`}
+              </T>
+            </View>
+          ) : several && paid.hint ? (
+            <T size={13} weight="semibold" color={theme.c.owe} style={{ textAlign: 'center' }} mono={receipt}>
+              {paid.hint}
+            </T>
+          ) : null}
+        </View>
+      ) : existing && existing.payers.length > 1 && total && total > 0n ? (
+        <View style={{ gap: 6 }}>
+          <Label>Paid by</Label>
+          <T size={14} color={theme.c.muted} mono={receipt}>
+            {payerAmounts(payersAt(existing.payers, total, existing.id), name)}
+          </T>
         </View>
       ) : null}
 
@@ -423,27 +502,6 @@ function ExpenseForm() {
           {problem}
         </T>
       ) : null}
-
-      {useKeypad ? (
-        <View style={{ gap: 6 }}>
-          <Divider />
-          {[['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['.', '0', 'del']].map((row) => (
-            <View key={row.join()} style={{ flexDirection: 'row', gap: 6 }}>
-              {row.map((k) => (
-                <Pressable
-                  key={k}
-                  accessibilityRole="button"
-                  accessibilityLabel={k === 'del' ? 'Delete digit' : k}
-                  onPress={() => press(k)}
-                  style={({ pressed }) => ({ flex: 1, height: 54, borderRadius: 14, backgroundColor: pressed ? theme.c.border : theme.c.surfaceAlt, alignItems: 'center', justifyContent: 'center' })}
-                >
-                  {k === 'del' ? <Feather name="delete" size={22} color={theme.c.text} /> : <T mono size={22}>{k}</T>}
-                </Pressable>
-              ))}
-            </View>
-          ))}
-        </View>
-      ) : null}
     </Screen>
   );
 }
@@ -467,7 +525,7 @@ function Stepper({ value, onMinus, onPlus, label }: { value: number; onMinus: ()
 }
 
 /** A small number field for one person's percentage or amount, with ₹ or % beside it. */
-function NumberBox({ value, onChange, label, prefix, suffix }: { value: string; onChange: (t: string) => void; label: string; prefix?: string; suffix?: string }) {
+function NumberBox({ value, onChange, label, prefix, suffix, placeholder = '0' }: { value: string; onChange: (t: string) => void; label: string; prefix?: string; suffix?: string; placeholder?: string }) {
   const { theme } = useTheme();
   const [focused, setFocused] = useState(false);
   return (
@@ -484,7 +542,7 @@ function NumberBox({ value, onChange, label, prefix, suffix }: { value: string; 
         onChangeText={(t) => onChange(t.replace(/[^\d.,]/g, ''))}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
-        placeholder="0"
+        placeholder={placeholder}
         placeholderTextColor={theme.c.muted}
         keyboardType="decimal-pad"
         selectTextOnFocus

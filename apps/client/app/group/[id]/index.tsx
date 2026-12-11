@@ -19,6 +19,7 @@ import {
   newMarks,
   splitWords,
   transfersOf,
+  payerNames,
 } from '../../../src/data/model';
 import { useStore } from '../../../src/data/StoreProvider';
 import { ExpenseDetail } from '../../../src/screens/ExpenseDetail';
@@ -42,7 +43,7 @@ export default function GroupScreen() {
   const { invite, notice, setNotice, sheet } = useInvite(group);
   const { openMenu, menu, notice: menuNotice, setNotice: setMenuNotice } = useGroupMenu(group);
   const expenses = group ? groupExpenses(state, group.id) : [];
-  const firstNeedy = expenses.find((e) => e.payer === ME && e.suggestions.some((s) => s.status === 'open')) ?? expenses[0];
+  const firstNeedy = expenses.find((e) => e.payers.some((p) => p.memberId === ME) && e.suggestions.some((s) => s.status === 'open')) ?? expenses[0];
   const [selected, setSelected] = useState<string | undefined>(wanted ?? firstNeedy?.id);
   const [showDeleted, setShowDeleted] = useState(false);
   // Laptop deep links (/group/x?e=id) pick the expense shown in the side panel.
@@ -210,7 +211,7 @@ export default function GroupScreen() {
             </View>
             <View style={styles.between}>
               <T mono size={12} color={theme.c.muted}>
-                {`${fmtDay(e.date).toUpperCase()} · ${name(e.payer).toUpperCase()} PAID${flagged ? ' · ✎ NOTE' : ''}${e.receipts.length ? ` · BILL×${e.receipts.length}` : ''}`}
+                {`${fmtDay(e.date).toUpperCase()} · ${payerNames(e.payers, name).toUpperCase()} PAID${flagged ? ' · ✎ NOTE' : ''}${e.receipts.length ? ` · BILL×${e.receipts.length}` : ''}`}
               </T>
               <T mono size={12} color={eff > 0n ? theme.c.get : eff < 0n ? theme.c.owe : theme.c.muted}>
                 {eff === 0n ? 'NOT IN' : `YOU ${inr(eff, { sign: true, symbol: false })}`}
@@ -266,7 +267,7 @@ export default function GroupScreen() {
                     </View>
                     <View style={[styles.row, { gap: 6 }]}>
                       <T size={13} color={theme.c.muted} style={{ flexShrink: 1 }}>
-                        {name(e.payer)} paid {inr(v.total)}
+                        {payerNames(e.payers, name)} paid {inr(v.total)}
                         {v.split.method !== 'equal' ? ` · ${splitWords(v.split)}` : ''}
                       </T>
                       {e.receipts.length ? (

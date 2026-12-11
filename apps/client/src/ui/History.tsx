@@ -1,5 +1,5 @@
 import { View } from 'react-native';
-import { type Change, type Expense, inr, methodWords, sharesFor, versionChanges } from '../data/model';
+import { type Change, type Expense, inr, methodWords, payerAmounts, sharesFor, versionChanges } from '../data/model';
 import { useTheme } from '../theme/ThemeProvider';
 import { T } from './kit';
 
@@ -14,8 +14,11 @@ export function changeText(c: Change, name: (id: string) => string): string {
       return `Amount ${inr(c.from)} → ${inr(c.to)}`;
     case 'title':
       return `Name “${c.from}” → “${c.to}”`;
-    case 'payer':
-      return `Paid by ${name(c.from)} → ${name(c.to)}`;
+    case 'payers': {
+      // One person paid it all, before and after: the names say it. Otherwise each person's amount matters.
+      const words = (x: typeof c.from) => (c.from.length === 1 && c.to.length === 1 ? name(x[0]!.memberId) : payerAmounts(x, name));
+      return `Paid by ${words(c.from)} → ${words(c.to)}`;
+    }
     case 'method':
       return `Split ${methodWords(c.from)} → ${methodWords(c.to)}`;
     case 'share':

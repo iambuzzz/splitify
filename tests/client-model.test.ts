@@ -39,7 +39,7 @@ describe('client demo model (M1)', () => {
 
   it('only the payer can edit or decide; others can only suggest', () => {
     const s = seed();
-    expect(reducer(s, { type: 'edit_expense', id: 'e2', title: 'x', total: 1n, payer: 'bilal', split: { method: 'equal', members: [ME] } })).toBe(s);
+    expect(reducer(s, { type: 'edit_expense', id: 'e2', title: 'x', total: 1n, payers: [{ memberId: 'bilal', amount: 1n }], split: { method: 'equal', members: [ME] } })).toBe(s);
     const sug = reducer(s, { type: 'suggest', id: 'e2', total: 200000n, split: { method: 'equal', members: [ME, 'bilal'] }, reason: 'Chitra skipped' });
     expect(sug.expenses.find((e) => e.id === 'e2')!.suggestions).toHaveLength(1);
     expect(balanceOf(sug, 'goa')).toBe(390000n);

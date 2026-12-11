@@ -20,10 +20,10 @@ describe('expense history (M5)', () => {
 
   it('an edit records who, when, the new name and payer, and the history shows the change', () => {
     let s = seed();
-    s = reducer(s, { type: 'edit_expense', id: 'e1', title: 'Hotel Zostel', total: 600000n, payer: ME, split: current(s.expenses.find((e) => e.id === 'e1')!).split });
+    s = reducer(s, { type: 'edit_expense', id: 'e1', title: 'Hotel Zostel', total: 600000n, payers: [{ memberId: ME, amount: 600000n }], split: current(s.expenses.find((e) => e.id === 'e1')!).split });
     const hotel = s.expenses.find((e) => e.id === 'e1')!;
     const v2 = current(hotel);
-    expect(v2).toMatchObject({ n: 2, by: ME, title: 'Hotel Zostel', payer: ME });
+    expect(v2).toMatchObject({ n: 2, by: ME, title: 'Hotel Zostel', payers: [{ memberId: ME, amount: 600000n }] });
     expect(v2.at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     const changes = versionChanges(hotel.versions[0]!, v2, hotel.id);
     expect(changes[0]).toEqual({ kind: 'amount', from: 660000n, to: 600000n });
@@ -47,8 +47,8 @@ describe('why do I owe this (M5)', () => {
     // Asha pays for Bilal; Bilal pays more for Chitra. Pooled, Asha is owed and Chitra owes her.
     let s = seed();
     s = reducer(s, { type: 'add_group', id: 'g', name: 'G', memberNames: ['B', 'C'] });
-    s = reducer(s, { type: 'add_expense', id: 'x1', groupId: 'g', title: 'A for B', icon: 'other', total: 10000n, payer: ME, split: { method: 'equal', members: ['gm0'] } });
-    s = reducer(s, { type: 'add_expense', id: 'x2', groupId: 'g', title: 'B for C', icon: 'other', total: 10000n, payer: 'gm0', split: { method: 'equal', members: ['gm1'] } });
+    s = reducer(s, { type: 'add_expense', id: 'x1', groupId: 'g', title: 'A for B', icon: 'other', total: 10000n, payers: [{ memberId: ME, amount: 10000n }], split: { method: 'equal', members: ['gm0'] } });
+    s = reducer(s, { type: 'add_expense', id: 'x2', groupId: 'g', title: 'B for C', icon: 'other', total: 10000n, payers: [{ memberId: 'gm0', amount: 10000n }], split: { method: 'equal', members: ['gm1'] } });
     const x = explainBalance(s, 'g', ME);
     expect(x.balance).toBe(10000n);
     expect(x.plan).toEqual([{ from: 'gm1', to: ME, amount: 10000n }]);
@@ -66,7 +66,7 @@ describe('CSV (M5)', () => {
 
   it('exports in Splitwise layout, keeps formulas as text, and columns add up to the balances', () => {
     let s = seed();
-    s = reducer(s, { type: 'add_expense', id: 'evil', groupId: 'goa', title: '=HYPERLINK("x")', icon: 'food', total: 40000n, payer: 'dev', split: { method: 'equal', members: [ME, 'dev'] } });
+    s = reducer(s, { type: 'add_expense', id: 'evil', groupId: 'goa', title: '=HYPERLINK("x")', icon: 'food', total: 40000n, payers: [{ memberId: 'dev', amount: 40000n }], split: { method: 'equal', members: [ME, 'dev'] } });
     const csv = groupCsv(s, 'goa');
     const rows = parseCsv(csv).filter((r) => r.some((c) => c !== ''));
     expect(rows[0]).toEqual(['Date', 'Description', 'Category', 'Cost', 'Currency', 'Asha', 'Bilal', 'Chitra', 'Dev']);

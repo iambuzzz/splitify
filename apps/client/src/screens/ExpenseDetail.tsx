@@ -1,7 +1,7 @@
 import { router } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Pressable, View } from 'react-native';
-import { ME, type Expense, balanceOf, canDelete, current, groupPhase, inr, memberName, percentText, reducer, sharesFor, splitWords } from '../data/model';
+import { ME, type Expense, balanceOf, canDelete, current, groupPhase, byAmount, inr, memberName, payerAmounts, payerNames, percentText, reducer, sharesFor, splitWords } from '../data/model';
 import { uuidv7 } from '../data/ids';
 import { expenseShareText } from '../data/share';
 import { appUrl, useStore } from '../data/StoreProvider';
@@ -42,7 +42,8 @@ export function ExpenseDetail({ expense: e }: { expense: Expense }) {
     return null;
   };
   const myDispute = e.disputes.some((d) => d.by === ME);
-  const meta = `${fmtDate(e.date)} · paid by ${name(e.payer).toLowerCase() === 'you' ? 'you' : name(e.payer)} · split ${splitWords(v.split)}`;
+  const several = e.payers.length > 1;
+  const meta = `${fmtDate(e.date)} · paid by ${payerNames(e.payers, (id) => (id === ME ? 'you' : name(id)))} · split ${splitWords(v.split)}`;
   // Opening an expense marks its current version (and its thread) as seen by me.
   useEffect(() => {
     if (e.canChat) markSeen(e.groupId, [{ type: 'expense', id: e.id, version: v.n, upTo: e.messages.at(-1)?.id }]);
@@ -73,6 +74,24 @@ export function ExpenseDetail({ expense: e }: { expense: Expense }) {
 
   const breakdown = (
     <View style={{ gap: 8 }}>
+      {/* One payer is already named under the title; with several, how much each of them put in. */}
+      {several ? (
+        <>
+          <Label>Paid</Label>
+          {byAmount(e.payers).map((p) => (
+            <View key={p.memberId} style={styles.between}>
+              <T mono={receipt} size={15}>
+                {receipt ? name(p.memberId).toUpperCase() : name(p.memberId)}
+              </T>
+              <T mono={receipt} size={15} weight="semibold">
+                {inr(p.amount, { symbol: !receipt })}
+              </T>
+            </View>
+          ))}
+          <Divider />
+          <Label>Split</Label>
+        </>
+      ) : null}
       {shares.map((s) => {
         const input = inputOf(s.memberId);
         return (
@@ -177,6 +196,11 @@ export function ExpenseDetail({ expense: e }: { expense: Expense }) {
                 “{s.reason}”
               </T>
             ) : null}
+            {several && s.total !== v.total ? (
+              <T size={13} color={theme.c.attnText}>
+                {`Paid becomes ${payerAmounts(s.payers, name)}`}
+              </T>
+            ) : null}
             {owner && editable ? (
               <View style={[styles.row, { gap: 10 }]}>
                 <Button title="Accept" size="md" flex={1} onPress={() => dispatch({ type: 'decide', id: e.id, suggestionId: s.id, accept: true })} />
@@ -184,7 +208,7 @@ export function ExpenseDetail({ expense: e }: { expense: Expense }) {
               </View>
             ) : (
               <T size={13} color={theme.c.attnText}>
-                {editable ? `Waiting for ${owner ? 'you' : name(e.payer)} to accept.` : 'The group is finished, so expenses can’t change now.'}
+                {editable ? `Waiting for ${owner ? 'you' : payerNames(e.payers, name, 'or')} to accept.` : 'The group is finished, so expenses can’t change now.'}
               </T>
             )}
           </Note>
@@ -222,7 +246,7 @@ export function ExpenseDetail({ expense: e }: { expense: Expense }) {
             Delete {e.title}?
           </T>
           <T size={14} color={theme.c.muted}>
-            {asAdmin ? `You’re deleting ${name(e.payer)}’s expense as an admin. Everyone sees you deleted it. ` : ''}
+            {asAdmin ? `You’re deleting ${payerNames(e.payers, name)}’s expense as an admin. Everyone sees you deleted it. ` : ''}
             {before === after
               ? `Your balance stays the same. Everyone in the group can see it was deleted, and ${asAdmin ? 'it can be restored' : 'you can restore it'}.`
               : `Your balance in this group changes from ${describe(before)} to ${describe(after)}. Payments already confirmed stay as they are. ${asAdmin ? 'It can be restored later.' : 'You can restore it later.'}`}

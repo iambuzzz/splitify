@@ -1,4 +1,4 @@
-import { type Expense, type State, ME, current, groupExpenses, inr, sharesFor, splitWords, transfersOf } from './model';
+import { type Expense, type State, current, groupExpenses, inr, payerNames, sharesFor, splitWords, transfersOf } from './model';
 
 /**
  * Text for sharing to WhatsApp. Amounts are left out unless asked for (a forwarded message can end up
@@ -35,6 +35,6 @@ export function expenseShareText(s: State, e: Expense, link: string, amounts: bo
   const v = current(e);
   const people = (sharesFor(v.total, v.split, e.id) ?? []).filter((x) => x.amount > 0n).length;
   const head = `${e.title}${amounts ? ` · ${inr(v.total)}` : ''} in ${group?.name ?? 'our group'} on Splitify`;
-  const detail = `Paid by ${e.payer === ME ? name(ME) : name(e.payer)}, split ${splitWords(v.split)} among ${people}.`;
+  const detail = `Paid by ${payerNames(e.payers, name)}, split ${splitWords(v.split)} among ${people}.`;
   return [head, detail, '', 'Have a look, and ask there if something seems off:', link].join('\n');
 }

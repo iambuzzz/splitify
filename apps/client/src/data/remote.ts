@@ -1,5 +1,5 @@
 import { api } from './api';
-import { type Action, type Expense, type ExpenseIcon, type Payment, type SeenMark, type SplitSpec, type State, ME, pairKey, reducer } from './model';
+import { type Action, type Expense, type ExpenseIcon, type Payer, type Payment, type SeenMark, type SplitSpec, type State, ME, pairKey, payersAt, reducer } from './model';
 
 /**
  * Builds the app's State from the API and turns the app's actions into API calls. The screens
@@ -82,21 +82,20 @@ function toExpense(d: Json, id: (m: string) => string): Expense | null {
   if (counted === null) return null;
   const versions = d.versions.filter((v: Json) => v.version <= counted);
   const last = versions[versions.length - 1];
-  const payer = mainPayer(last);
   return {
     id: d.id,
     groupId: d.groupId,
     title: last.title,
     icon: ICONS.includes(last.category) ? last.category : 'other',
     date: d.date,
-    payer: id(payer.memberId),
+    payers: toPayers(last, id),
     versions: versions.map((v: Json) => ({
       n: v.version,
       total: BigInt(v.ledgerTotal),
       split: toSpec(v.split, id),
       by: id(v.createdBy),
       title: v.title,
-      payer: id(mainPayer(v).memberId),
+      payers: toPayers(v, id),
       at: v.createdAt,
     })),
     deleted: d.status === 'deleted',
@@ -113,6 +112,7 @@ function toExpense(d: Json, id: (m: string) => string): Expense | null {
       by: id(s.authorId),
       total: BigInt(s.proposal.total),
       split: toSpec(s.proposal.split, id),
+      payers: s.proposal.payers.map((p: Json) => ({ memberId: id(p.memberId), amount: BigInt(p.amount) })),
       reason: s.reason ?? '',
       baseVersion: s.baseVersion,
       status: s.status === 'withdrawn' ? 'declined' : s.status,
@@ -120,8 +120,9 @@ function toExpense(d: Json, id: (m: string) => string): Expense | null {
   };
 }
 
-/** The app shows one payer per expense: whoever paid the most in that version. */
-const mainPayer = (v: Json): Json => [...v.payers].sort((a: Json, b: Json) => (BigInt(b.amount) > BigInt(a.amount) ? 1 : -1))[0];
+/** Who paid in this version, in the group's currency (the lines add up to the version's ledger total). */
+const toPayers = (v: Json, id: (m: string) => string): Payer[] =>
+  v.lines.filter((l: Json) => l.paid !== '0').map((l: Json) => ({ memberId: id(l.memberId), amount: BigInt(l.paid) }));
 
 function toPayment(p: Json, groupId: string, id: (m: string) => string): Payment {
   return {
@@ -173,14 +174,14 @@ export async function perform(a: Action, r: Remote): Promise<void> {
             .filter(([, n]) => n > 0)
             .map(([m, n]) => ({ memberId: real(groupId, m), shares: String(n) })),
         };
-  const content = (groupId: string, x: { title: string; total: bigint; payer: string; split: SplitSpec }, meta?: ExpenseMeta, icon?: string) => ({
+  const content = (groupId: string, x: { title: string; total: bigint; payers: Payer[]; split: SplitSpec }, meta?: ExpenseMeta, icon?: string) => ({
     title: x.title,
     notes: meta?.notes,
     category: icon ?? meta?.category,
     date: meta?.date ?? today(),
     currency: 'INR',
     total: x.total.toString(),
-    payers: [{ memberId: real(groupId, x.payer), amount: x.total.toString() }],
+    payers: x.payers.map((p) => ({ memberId: real(groupId, p.memberId), amount: p.amount.toString() })),
     split: split(groupId, x.split),
   });
   const base = (expenseId: string) => r.meta[expenseId]!.currentVersion;
@@ -222,7 +223,7 @@ export async function perform(a: Action, r: Remote): Promise<void> {
     case 'suggest': {
       const g = groupOf(a.id);
       const e = r.state.expenses.find((x) => x.id === a.id)!;
-      const proposal = content(g, { title: e.title, total: a.total, payer: e.payer, split: a.split }, r.meta[a.id]);
+      const proposal = content(g, { title: e.title, total: a.total, payers: payersAt(e.payers, a.total, e.id), split: a.split }, r.meta[a.id]);
       await api.send('POST', `/expenses/${a.id}/suggestions`, { baseVersion: base(a.id), proposal, reason: a.reason || undefined });
       return;
     }

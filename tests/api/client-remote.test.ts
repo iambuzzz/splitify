@@ -54,14 +54,14 @@ describe('app data layer against the API', () => {
 
     // Asha adds the hotel; the app shows the same balance as the server.
     const hotel = uuidv7();
-    await perform({ type: 'add_expense', id: hotel, groupId, title: 'Hotel', icon: 'hotel', total: 600000n, payer: ME, split: { method: 'equal', members: [ME, benId, chetanId] } }, r);
+    await perform({ type: 'add_expense', id: hotel, groupId, title: 'Hotel', icon: 'hotel', total: 600000n, payers: [{ memberId: ME, amount: 600000n }], split: { method: 'equal', members: [ME, benId, chetanId] } }, r);
     r = await balances(asha, groupId);
     expect(balanceOf(r.state, groupId)).toBe(400000n);
-    expect(r.state.expenses[0]).toMatchObject({ id: hotel, title: 'Hotel', icon: 'hotel', payer: ME });
+    expect(r.state.expenses[0]).toMatchObject({ id: hotel, title: 'Hotel', icon: 'hotel', payers: [{ memberId: ME, amount: 600000n }] });
 
     // For Ben, Asha is a normal member and he is ME.
     let rb = await balances(ben, groupId);
-    const ashaId = rb.state.expenses[0]!.payer;
+    const ashaId = rb.state.expenses[0]!.payers[0]!.memberId;
     expect(ashaId).not.toBe(ME);
     expect(balanceOf(rb.state, groupId)).toBe(-200000n);
 
@@ -103,7 +103,7 @@ describe('app data layer against the API', () => {
 
     // A title edit keeps the icon and the date.
     r = await signedIn(asha);
-    await perform({ type: 'edit_expense', id: hotel, title: 'Hotel Sea View', total: 540000n, payer: ME, split: { method: 'equal', members: [ME, benId, chetanId] } }, r);
+    await perform({ type: 'edit_expense', id: hotel, title: 'Hotel Sea View', total: 540000n, payers: [{ memberId: ME, amount: 540000n }], split: { method: 'equal', members: [ME, benId, chetanId] } }, r);
     r = await balances(asha, groupId);
     expect(r.state.expenses[0]).toMatchObject({ title: 'Hotel Sea View', icon: 'hotel' });
 
@@ -153,7 +153,7 @@ describe('app data layer against the API', () => {
       ['Rahul', 'member', false],
     ]);
     await perform({ type: 'set_role', groupId, memberId: benId, role: 'admin' }, r);
-    await perform({ type: 'add_expense', id: uuidv7(), groupId, title: 'Snacks', icon: 'food', total: 30000n, payer: ME, split: { method: 'equal', members: [ME, rahul] } }, r);
+    await perform({ type: 'add_expense', id: uuidv7(), groupId, title: 'Snacks', icon: 'food', total: 30000n, payers: [{ memberId: ME, amount: 30000n }], split: { method: 'equal', members: [ME, rahul] } }, r);
     r = await signedIn(asha);
     expect(r.state.roster[groupId]!.find((m) => m.id === benId)!.role).toBe('admin');
     await perform({ type: 'remove_member', groupId, memberId: rahul, acknowledgeBalance: true }, r);
@@ -177,7 +177,7 @@ describe('app data layer against the API', () => {
     ];
     for (const split of splits) {
       const e = uuidv7();
-      await perform({ type: 'add_expense', id: e, groupId, title: split.method, icon: 'other', total: 100000n, payer: ME, split }, r);
+      await perform({ type: 'add_expense', id: e, groupId, title: split.method, icon: 'other', total: 100000n, payers: [{ memberId: ME, amount: 100000n }], split }, r);
       r = await balances(asha, groupId);
       expect(current(r.state.expenses.find((x) => x.id === e)!).split).toEqual(split);
     }
@@ -185,9 +185,62 @@ describe('app data layer against the API', () => {
     expect(balanceOf(r.state, groupId)).toBe(150000n);
     // Editing a percentage split into exact amounts is a new version, and the history says so.
     const first = r.state.expenses.find((x) => x.title === 'percent')!;
-    await perform({ type: 'edit_expense', id: first.id, title: 'percent', total: 100000n, payer: ME, split: { method: 'exact', amounts: { [ME]: 40000n, [b]: 60000n } } }, r);
+    await perform({ type: 'edit_expense', id: first.id, title: 'percent', total: 100000n, payers: [{ memberId: ME, amount: 100000n }], split: { method: 'exact', amounts: { [ME]: 40000n, [b]: 60000n } } }, r);
     r = await balances(asha, groupId);
     expect(r.state.expenses.find((x) => x.id === first.id)!.versions.map((v) => v.split.method)).toEqual(['percent', 'exact']);
+  });
+
+  it('a bill two people paid: saved, counted and editable for both, on the server as in the app', async () => {
+    const [asha, ben, chetan] = [await api.user('Asha'), await api.user('Ben'), await api.user('Chetan')];
+    const groupId = uuidv7();
+    as = asha;
+    await perform({ type: 'add_group', id: groupId, name: 'Goa', memberNames: ['Ben', 'Chetan'] }, emptyRemote());
+    let r = await signedIn(asha);
+    const idOf = (name: string) => Object.values(r.state.members).find((m) => m.name === name)!.id;
+    const [benId, chetanId] = [idOf('Ben'), idOf('Chetan')];
+    for (const [u, claimMemberId] of [[ben, benId], [chetan, chetanId]] as const) {
+      const invite = ok(await asha.send('POST', `/groups/${groupId}/invites`, {}), 201).body;
+      ok(await u.send('POST', '/invites/accept', { token: invite.token, claimMemberId }));
+    }
+
+    // ₹900 for three: Asha paid ₹600, Ben ₹300, so Chetan owes his ₹300 and Ben is square.
+    const e = uuidv7();
+    as = asha;
+    await perform({ type: 'add_expense', id: e, groupId, title: 'Dinner', icon: 'food', total: 90000n, payers: [{ memberId: ME, amount: 60000n }, { memberId: benId, amount: 30000n }], split: { method: 'equal', members: [ME, benId, chetanId] } }, r);
+    const ledger = async () => {
+      const rows = await api.query<{ member_id: string; n: string }>('select member_id, sum(amount_minor)::text n from app.ledger_entries where group_id = $1 group by 1 having sum(amount_minor) <> 0', [groupId]);
+      return Object.fromEntries(rows.rows.map((x) => [x.member_id, x.n]));
+    };
+    r = await balances(asha, groupId);
+    expect(await ledger()).toEqual({ [r.me[groupId]!]: '30000', [chetanId]: '-30000' });
+    expect(r.state.expenses[0]!.payers).toHaveLength(2);
+    let rb = await balances(ben, groupId);
+    const ashaId = r.me[groupId]!;
+    const paid = (x: Remote) => Object.fromEntries(x.state.expenses[0]!.payers.map((p) => [p.memberId, p.amount]));
+    expect(paid(rb)).toEqual({ [ashaId]: 60000n, [ME]: 30000n });
+
+    // Chetan didn't pay, so he suggests: the new total keeps who paid, in proportion. Ben may accept it.
+    const rc = await balances(chetan, groupId);
+    expect(rc.state.expenses[0]!.owners).not.toContain(ME);
+    await perform({ type: 'suggest', id: e, total: 60000n, split: { method: 'equal', members: [ashaId, benId, ME] }, reason: 'Discount' }, rc);
+    rb = await signedIn(ben);
+    const sg = rb.state.expenses[0]!.suggestions[0]!;
+    expect(Object.fromEntries(sg.payers.map((p) => [p.memberId, p.amount]))).toEqual({ [ashaId]: 40000n, [ME]: 20000n });
+    await perform({ type: 'decide', id: e, suggestionId: sg.id, accept: true }, rb);
+    rb = await balances(ben, groupId);
+    expect(paid(rb)).toEqual({ [ashaId]: 40000n, [ME]: 20000n });
+
+    // Ben paid part of it, so he can edit it too: in fact each paid half.
+    await perform({ type: 'edit_expense', id: e, title: 'Dinner', total: 60000n, payers: [{ memberId: ashaId, amount: 30000n }, { memberId: ME, amount: 30000n }], split: { method: 'equal', members: [ashaId, ME, chetanId] } }, rb);
+    await balances(asha, groupId);
+    expect(await ledger()).toEqual({ [ashaId]: '10000', [benId]: '10000', [chetanId]: '-20000' });
+
+    // Amounts that miss the total never get in.
+    rb = await signedIn(ben);
+    await expect(
+      perform({ type: 'edit_expense', id: e, title: 'Dinner', total: 60000n, payers: [{ memberId: ashaId, amount: 30000n }, { memberId: ME, amount: 20000n }], split: { method: 'equal', members: [ME] } }, rb),
+    ).rejects.toThrow();
+    expect((await api.query('select * from app.reconcile()')).rows).toEqual([]);
   });
 
   it('a confirmed payment does not jump back when an older reload arrives late', async () => {
@@ -199,9 +252,9 @@ describe('app data layer against the API', () => {
     const invite = ok(await asha.send('POST', `/groups/${groupId}/invites`, {}), 201).body;
     ok(await ben.send('POST', '/invites/accept', { token: invite.token }));
     let r = await signedIn(asha);
-    await perform({ type: 'add_expense', id: uuidv7(), groupId, title: 'Cab', icon: 'taxi', total: 40000n, payer: ME, split: { method: 'equal', members: r.state.groups[0]!.members } }, r);
+    await perform({ type: 'add_expense', id: uuidv7(), groupId, title: 'Cab', icon: 'taxi', total: 40000n, payers: [{ memberId: ME, amount: 40000n }], split: { method: 'equal', members: r.state.groups[0]!.members } }, r);
     const rb = await signedIn(ben);
-    await perform({ type: 'record_payment', groupId, from: ME, to: rb.state.expenses[0]!.payer, amount: 20000n, via: 'upi' }, rb);
+    await perform({ type: 'record_payment', groupId, from: ME, to: rb.state.expenses[0]!.payers[0]!.memberId, amount: 20000n, via: 'upi' }, rb);
 
     // Asha's app asked for the group (request 1) just before she tapped "Yes, got it".
     as = asha;
@@ -235,7 +288,7 @@ describe('app data layer against the API', () => {
     await perform({ type: 'add_group', id: groupId, name: 'Trip', memberNames: ['Ben'] }, emptyRemote());
     let r = await signedIn(asha);
     const e = uuidv7();
-    await perform({ type: 'add_expense', id: e, groupId, title: 'Cab', icon: 'taxi', total: 40000n, payer: ME, split: { method: 'equal', members: r.state.groups[0]!.members } }, r);
+    await perform({ type: 'add_expense', id: e, groupId, title: 'Cab', icon: 'taxi', total: 40000n, payers: [{ memberId: ME, amount: 40000n }], split: { method: 'equal', members: r.state.groups[0]!.members } }, r);
     r = await signedIn(asha);
     const stale = { [groupId]: { data: await fetchSnapshot(groupId), seq: 1 } };
     const ask: Pending = { key: 1, action: { type: 'post', id: e, messageId: uuidv7(), text: 'Toll included?', question: true }, group: groupId, sentAt: 2, base: stale[groupId] };
@@ -256,10 +309,10 @@ describe('app data layer against the API', () => {
     await perform({ type: 'add_group', id: groupId, name: 'Trip', memberNames: ['Ben'] }, emptyRemote());
     let r = await signedIn(asha);
     const e = uuidv7();
-    await perform({ type: 'add_expense', id: e, groupId, title: 'Cab', icon: 'taxi', total: 40000n, payer: ME, split: { method: 'equal', members: r.state.groups[0]!.members } }, r);
+    await perform({ type: 'add_expense', id: e, groupId, title: 'Cab', icon: 'taxi', total: 40000n, payers: [{ memberId: ME, amount: 40000n }], split: { method: 'equal', members: r.state.groups[0]!.members } }, r);
     r = await signedIn(asha);
     const before = { [groupId]: { data: await fetchSnapshot(groupId), seq: 1 } };
-    const rename: Pending = { key: 1, action: { type: 'edit_expense', id: e, title: 'Taxi', total: 40000n, payer: ME, split: current(r.state.expenses[0]!).split }, group: groupId, sentAt: 2, base: before[groupId] };
+    const rename: Pending = { key: 1, action: { type: 'edit_expense', id: e, title: 'Taxi', total: 40000n, payers: [{ memberId: ME, amount: 40000n }], split: current(r.state.expenses[0]!).split }, group: groupId, sentAt: 2, base: before[groupId] };
     // The second change shares the first one's starting point (that's what the store records).
     const ask: Pending = { key: 2, action: { type: 'post', id: e, messageId: uuidv7(), text: 'Toll?', question: false }, group: groupId, sentAt: 3, base: before[groupId] };
     const show = (snaps: Record<string, { data: unknown; seq: number }>, p: Pending[]) => {
@@ -294,11 +347,11 @@ describe('app data layer against the API', () => {
     let r = await signedIn(asha);
     const e = uuidv7();
     const benId = r.state.groups[0]!.members.find((m) => m !== ME)!;
-    await perform({ type: 'add_expense', id: e, groupId, title: 'Wi-Fi', icon: 'wifi', total: 120000n, payer: ME, split: { method: 'equal', members: [ME, benId] } }, r);
+    await perform({ type: 'add_expense', id: e, groupId, title: 'Wi-Fi', icon: 'wifi', total: 120000n, payers: [{ memberId: ME, amount: 120000n }], split: { method: 'equal', members: [ME, benId] } }, r);
     const rb = await signedIn(ben);
     // Ben is not an owner: editing directly is refused (he can suggest instead).
     await expect(
-      perform({ type: 'edit_expense', id: e, title: 'Wi-Fi', total: 1000n, payer: rb.state.expenses[0]!.payer, split: { method: 'equal', members: [ME] } }, rb),
+      perform({ type: 'edit_expense', id: e, title: 'Wi-Fi', total: 1000n, payers: [{ memberId: rb.state.expenses[0]!.payers[0]!.memberId, amount: 1000n }], split: { method: 'equal', members: [ME] } }, rb),
     ).rejects.toThrow('You are not allowed to do this');
     r = await signedIn(asha);
     expect(current(r.state.expenses[0]!).total).toBe(120000n);

@@ -91,7 +91,7 @@ export function groupCsv(s: State, groupId: string): string {
     const v = current(e);
     const nets = new Map<string, bigint>();
     for (const x of sharesFor(v.total, v.split, e.id) ?? []) nets.set(x.memberId, (nets.get(x.memberId) ?? 0n) - x.amount);
-    nets.set(e.payer, (nets.get(e.payer) ?? 0n) + v.total);
+    for (const p of e.payers) nets.set(p.memberId, (nets.get(p.memberId) ?? 0n) + p.amount);
     for (const id of nets.keys()) note(id);
     rows.push({ date: e.date, title: e.title, category: CATEGORY[e.icon], cost: v.total, nets });
   }

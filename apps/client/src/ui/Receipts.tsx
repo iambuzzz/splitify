@@ -158,7 +158,7 @@ export function Receipts({ expense: e, name }: { expense: Expense; name: (id: st
   const [open, setOpen] = useState<{ r: Receipt; askRemove: boolean } | null>(null);
   const member = state.groups.find((g) => g.id === e.groupId)?.members.includes(ME) ?? false;
   const canAdd = features.receipts && Platform.OS === 'web' && member && e.receipts.length < 20;
-  const canRemove = (r: Receipt) => member && (r.by === ME || e.payer === ME || isAdmin(state, e.groupId));
+  const canRemove = (r: Receipt) => member && (r.by === ME || e.payers.some((p) => p.memberId === ME) || isAdmin(state, e.groupId));
 
   if (!e.receipts.length && !canAdd) return null;
 

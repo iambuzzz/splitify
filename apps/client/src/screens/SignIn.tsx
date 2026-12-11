@@ -239,7 +239,7 @@ export function SignIn() {
   const valid = EMAIL.test(email.trim());
   return (
     <Screen maxWidth={440} footer={<Button title={busy ? 'Sending…' : 'Email me a code'} disabled={!valid || busy} onPress={sendCode} />}>
-      <Intro title="Sign in to Splitify" text="Keep chatting on WhatsApp. Keep the money here. No password: we email you a code." />
+      <Intro title="Sign in to Splitify" text="No password: we email you a code." />
       {googleOn ? (
         <>
           <GoogleButton disabled={busy} onPress={google} />

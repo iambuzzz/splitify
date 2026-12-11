@@ -7,7 +7,7 @@ import {
   settlementPostings,
   simplifyDebts,
 } from '@app/ledger';
-import { formatAmount } from '@app/money';
+import { allocate, formatAmount, parseAmount } from '@app/money';
 
 /**
  * The app's state. In demo mode the reducer below changes it locally (money maths uses the real
@@ -59,14 +59,20 @@ export function parseShares(text: string): number | null {
   return /^\d{1,6}(\.\d{1,2})?$/.test(t) ? Number(t) : null;
 }
 
+/** Someone who paid part (or all) of a bill. A bill's payers always add up to its total. */
+export interface Payer {
+  memberId: string;
+  amount: bigint;
+}
+
 export interface Version {
   n: number;
   total: bigint;
   split: SplitSpec;
   by: string;
-  /** Name and payer as of this version, and when it was made (ISO). Missing in some demo data. */
+  /** Name and who paid as of this version, and when it was made (ISO). Missing in some demo data. */
   title?: string;
-  payer?: string;
+  payers?: Payer[];
   at?: string;
 }
 
@@ -74,7 +80,7 @@ export interface Version {
 export type Change =
   | { kind: 'amount'; from: bigint; to: bigint }
   | { kind: 'title'; from: string; to: string }
-  | { kind: 'payer'; from: string; to: string }
+  | { kind: 'payers'; from: Payer[]; to: Payer[] }
   | { kind: 'method'; from: SplitSpec['method']; to: SplitSpec['method'] }
   | { kind: 'share'; member: string; from: bigint; to: bigint }
   | { kind: 'added'; member: string; to: bigint }
@@ -85,6 +91,8 @@ export interface Suggestion {
   by: string;
   total: bigint;
   split: SplitSpec;
+  /** Who paid, at the suggested total. */
+  payers: Payer[];
   reason: string;
   baseVersion: number;
   status: 'open' | 'accepted' | 'declined' | 'outdated';
@@ -147,7 +155,8 @@ export interface Expense {
   icon: ExpenseIcon;
   /** Calendar date, YYYY-MM-DD. */
   date: string;
-  payer: string;
+  /** Who paid, and how much each: one person or several, adding up to the current total. */
+  payers: Payer[];
   versions: Version[];
   deleted: boolean;
   disputes: { by: string; reason: string }[];
@@ -156,7 +165,7 @@ export interface Expense {
   canChat: boolean;
   suggestions: Suggestion[];
   receipts: Receipt[];
-  /** Who may edit it: whoever added it and whoever paid. */
+  /** Who may edit it: whoever added it and everyone who paid. */
   owners: string[];
   /** Deleted: by whom (the owner, or an admin). */
   deletedBy?: string;
@@ -240,12 +249,82 @@ export function sharesFor(total: bigint, spec: SplitSpec, seed: string) {
 
 export const current = (e: Expense): Version => e.versions[e.versions.length - 1]!;
 
-/** What changed from one version to the next: amount, name, payer, how it's split, and each person's share. */
+// ---------- who paid ----------
+
+/** What this member paid towards the bill; 0 if they didn't. */
+export const paidBy = (e: Expense, memberId = ME): bigint => e.payers.find((p) => p.memberId === memberId)?.amount ?? 0n;
+
+/** Who paid, in words: "You", "You and Riya", "You, Riya and Dev", "You, Riya and 3 others". Me first, then whoever paid most. */
+export function payerNames(payers: Payer[], name: (id: string) => string, joiner: 'and' | 'or' = 'and'): string {
+  const names = byAmount(payers).map((p) => name(p.memberId));
+  if (names.length > 3) return `${names[0]}, ${names[1]} ${joiner} ${names.length - 2} others`;
+  return names.length > 1 ? `${names.slice(0, -1).join(', ')} ${joiner} ${names.at(-1)}` : (names[0] ?? '');
+}
+
+/** "You ₹700 · Riya ₹300" */
+export const payerAmounts = (payers: Payer[], name: (id: string) => string) =>
+  byAmount(payers).map((p) => `${name(p.memberId)} ${inr(p.amount)}`).join(' · ');
+
+/** Me first, then the largest amount. */
+export const byAmount = (payers: Payer[]): Payer[] =>
+  [...payers].sort((a, b) => Number(b.memberId === ME) - Number(a.memberId === ME) || (b.amount > a.amount ? 1 : b.amount < a.amount ? -1 : 0));
+
+/** The same people paying a different total, in the same proportion (a suggestion changes the total, not who paid). */
+export function payersAt(payers: Payer[], total: bigint, seed: string): Payer[] {
+  if (total <= 0n || payers.length === 0) return payers;
+  const parts = allocate(total, payers.map((p) => p.amount), payers.map((p) => p.memberId), `${seed}:payers`);
+  return payers.map((p, i) => ({ memberId: p.memberId, amount: parts[i]! })).filter((p) => p.amount > 0n);
+}
+
+/**
+ * Who paid what, from the form: the people picked, and the amounts typed for some of them. Whoever
+ * has nothing typed shares what's left equally, so ₹700 typed for one of two people on a ₹1,000 bill
+ * leaves ₹300 for the other. `payers` is null until it adds up to the total; `hint` says what's off.
+ */
+export function paidFrom(total: bigint | null, picked: string[], typed: Record<string, string>, seed: string): { payers: Payer[] | null; hint: string } {
+  const no = (hint: string) => ({ payers: null, hint });
+  if (!picked.length) return no('Pick who paid.');
+  if (total === null || total <= 0n) return no('');
+  if (picked.length === 1) return { payers: [{ memberId: picked[0]!, amount: total }], hint: '' };
+  const amounts = new Map<string, bigint>();
+  let sum = 0n;
+  for (const m of picked) {
+    const text = (typed[m] ?? '').replace(/[,₹\s]/g, '');
+    if (!text) continue;
+    try {
+      const a = parseAmount(text, 'INR');
+      if (a <= 0n) return no('Someone who paid nothing can come off the list: tap their name.');
+      amounts.set(m, a);
+      sum += a;
+    } catch {
+      return no('Type amounts like 300 or 250.50.');
+    }
+  }
+  const rest = picked.filter((m) => !amounts.has(m));
+  const left = total - sum;
+  if (left < 0n) return no(`${inr(-left)} more than the bill`);
+  if (!rest.length && left > 0n) return no(`${inr(left)} still to add`);
+  if (rest.length) {
+    const parts = allocate(left, rest.map(() => 1n), rest, `${seed}:payers`);
+    if (parts.some((p) => p <= 0n)) return no('The amounts typed already cover the bill. Lower one, or tap a name to take them off.');
+    rest.forEach((m, i) => amounts.set(m, parts[i]!));
+  }
+  return { payers: picked.map((memberId) => ({ memberId, amount: amounts.get(memberId)! })), hint: '' };
+}
+
+/** One person paying the whole bill is the same whatever the total; several are the same only with the same amounts. */
+function samePayers(a: Payer[], b: Payer[]): boolean {
+  if (a.length !== b.length) return false;
+  if (a.length === 1) return a[0]!.memberId === b[0]!.memberId;
+  return a.every((p) => b.some((q) => q.memberId === p.memberId && q.amount === p.amount));
+}
+
+/** What changed from one version to the next: amount, name, who paid, how it's split, and each person's share. */
 export function versionChanges(prev: Version, next: Version, seed: string): Change[] {
   const out: Change[] = [];
   if (prev.total !== next.total) out.push({ kind: 'amount', from: prev.total, to: next.total });
   if (prev.title !== undefined && next.title !== undefined && prev.title !== next.title) out.push({ kind: 'title', from: prev.title, to: next.title });
-  if (prev.payer !== undefined && next.payer !== undefined && prev.payer !== next.payer) out.push({ kind: 'payer', from: prev.payer, to: next.payer });
+  if (prev.payers && next.payers && !samePayers(prev.payers, next.payers)) out.push({ kind: 'payers', from: prev.payers, to: next.payers });
   if (prev.split.method !== next.split.method) out.push({ kind: 'method', from: prev.split.method, to: next.split.method });
   const before = new Map((sharesFor(prev.total, prev.split, seed) ?? []).map((x) => [x.memberId, x.amount]));
   const after = new Map((sharesFor(next.total, next.split, seed) ?? []).map((x) => [x.memberId, x.amount]));
@@ -268,7 +347,7 @@ function expensePostings(e: Expense): Posting[] {
       kind: 'expense',
       currency: 'INR',
       total: v.total,
-      payers: [{ memberId: e.payer, amount: v.total }],
+      payers: e.payers,
       split: toSplitInput(v.split),
     },
     'INR',
@@ -399,7 +478,7 @@ export function explainBalance(s: State, groupId: string, memberId = ME) {
   let share = 0n;
   for (const e of groupExpenses(s, groupId)) {
     const v = current(e);
-    const p = e.payer === memberId ? v.total : 0n;
+    const p = paidBy(e, memberId);
     const sh = sharesFor(v.total, v.split, e.id)?.find((x) => x.memberId === memberId)?.amount ?? 0n;
     if (p === 0n && sh === 0n) continue;
     paid += p;
@@ -535,8 +614,8 @@ export type Action =
   | { type: 'reopen_group'; groupId: string }
   /** The owner hands the group over; they stay on as an admin. */
   | { type: 'make_owner'; groupId: string; memberId: string }
-  | { type: 'add_expense'; id: string; groupId: string; title: string; icon: ExpenseIcon; total: bigint; payer: string; split: SplitSpec }
-  | { type: 'edit_expense'; id: string; title: string; total: bigint; payer: string; split: SplitSpec }
+  | { type: 'add_expense'; id: string; groupId: string; title: string; icon: ExpenseIcon; total: bigint; payers: Payer[]; split: SplitSpec }
+  | { type: 'edit_expense'; id: string; title: string; total: bigint; payers: Payer[]; split: SplitSpec }
   /** From a Splitwise file: a dated expense with exact shares (member id → amount, summing to `total`). */
   | { type: 'import_expense'; id: string; groupId: string; title: string; date: string; total: bigint; payer: string; shares: Record<string, bigint> }
   | { type: 'suggest'; id: string; total: bigint; split: SplitSpec; reason: string }
@@ -573,10 +652,12 @@ const mapExpense = (s: State, id: string, fn: (e: Expense) => Expense): State =>
   expenses: s.expenses.map((e) => (e.id === id ? fn(e) : e)),
 });
 
-function withVersion(e: Expense, total: bigint, split: SplitSpec, by: string, title = e.title, payer = e.payer): Expense {
+function withVersion(e: Expense, total: bigint, split: SplitSpec, by: string, title = e.title, payers = payersAt(e.payers, total, e.id)): Expense {
   return {
     ...e,
-    versions: [...e.versions, { n: current(e).n + 1, total, split, by, title, payer, at: now() }],
+    title,
+    payers,
+    versions: [...e.versions, { n: current(e).n + 1, total, split, by, title, payers, at: now() }],
     disputes: [],
     suggestions: e.suggestions.map((x) => (x.status === 'open' ? { ...x, status: 'outdated' as const } : x)),
   };
@@ -637,29 +718,30 @@ export function reducer(s: State, a: Action, me = ME): State {
         title: a.title,
         icon: a.icon,
         date: today(),
-        payer: a.payer,
-        versions: [{ n: 1, total: a.total, split: a.split, by: me, title: a.title, payer: a.payer, at: now() }],
+        payers: a.payers,
+        versions: [{ n: 1, total: a.total, split: a.split, by: me, title: a.title, payers: a.payers, at: now() }],
         deleted: false,
         disputes: [],
         messages: [],
         canChat: true,
         suggestions: [],
         receipts: [],
-        owners: [...new Set([me, a.payer])],
+        owners: [...new Set([me, ...a.payers.map((p) => p.memberId)])],
       };
       return { ...s, expenses: [e, ...s.expenses] };
     }
     case 'import_expense': {
       if (find(a.id)) return s;
       const split: SplitSpec = { method: 'exact', amounts: a.shares };
+      const payers = [{ memberId: a.payer, amount: a.total }];
       const e: Expense = {
         id: a.id,
         groupId: a.groupId,
         title: a.title,
         icon: 'other',
         date: a.date,
-        payer: a.payer,
-        versions: [{ n: 1, total: a.total, split, by: me, title: a.title, payer: a.payer, at: now() }],
+        payers,
+        versions: [{ n: 1, total: a.total, split, by: me, title: a.title, payers, at: now() }],
         deleted: false,
         disputes: [],
         messages: [],
@@ -673,12 +755,14 @@ export function reducer(s: State, a: Action, me = ME): State {
     case 'edit_expense': {
       const e = find(a.id);
       if (!e || !e.owners.includes(me)) return s;
-      return mapExpense(s, a.id, (x) => ({ ...withVersion(x, a.total, a.split, me, a.title, a.payer), title: a.title, payer: a.payer }));
+      // As on the server: whoever added it, and everyone who pays for it now, can edit it.
+      const owners = [...new Set([e.versions[0]!.by, ...a.payers.map((p) => p.memberId)])];
+      return mapExpense(s, a.id, (x) => ({ ...withVersion(x, a.total, a.split, me, a.title, a.payers), owners }));
     }
     case 'suggest': {
       const e = find(a.id);
       if (!e || e.owners.includes(me)) return s;
-      const sg: Suggestion = { id: uid('s'), by: me, total: a.total, split: a.split, reason: a.reason, baseVersion: current(e).n, status: 'open' };
+      const sg: Suggestion = { id: uid('s'), by: me, total: a.total, split: a.split, payers: payersAt(e.payers, a.total, e.id), reason: a.reason, baseVersion: current(e).n, status: 'open' };
       return bump(mapExpense(s, a.id, (x) => ({ ...x, suggestions: [...x.suggestions, sg] })));
     }
     case 'decide': {
@@ -692,7 +776,7 @@ export function reducer(s: State, a: Action, me = ME): State {
         }));
       }
       return mapExpense(s, a.id, (x) => {
-        const next = withVersion(x, sg.total, sg.split, me);
+        const next = withVersion(x, sg.total, sg.split, me, x.title, sg.payers);
         return { ...next, suggestions: next.suggestions.map((y) => (y.id === sg.id ? { ...y, status: 'accepted' as const } : y)) };
       });
     }
@@ -777,7 +861,7 @@ const all4 = [ME, 'bilal', 'chitra', 'dev'];
 export function seed(): State {
   const nights: SplitSpec = { method: 'shares', shares: { [ME]: 3, bilal: 3, chitra: 2, dev: 3 } };
   const blank = { deleted: false, disputes: [], messages: [], canChat: true, suggestions: [], receipts: [] };
-  const owned = (payer: string) => ({ payer, owners: [payer] });
+  const owned = (payer: string, total: bigint) => ({ payers: [{ memberId: payer, amount: total }], owners: [payer] });
   return {
     nextId: 100,
     members: Object.fromEntries(
@@ -809,11 +893,11 @@ export function seed(): State {
       { id: 'lunch', name: 'Office lunch', members: [ME, 'kabir', 'isha', 'tara', 'neel', 'meera'], finishedAt: '2026-10-12T10:00:00.000Z', closedAt: '2026-10-12T10:00:00.000Z' },
     ],
     expenses: [
-      { ...blank, id: 'e3', groupId: 'goa', title: 'Taxi', icon: 'taxi', date: '2026-10-22', ...owned('dev'), versions: [
-          { n: 1, total: 120000n, split: { method: 'equal', members: [ME, 'bilal', 'chitra', 'dev'] }, by: 'dev', title: 'Cab', payer: 'dev', at: '2026-10-22T08:10:00.000Z' },
-          { n: 2, total: 90000n, split: { method: 'equal', members: [ME, 'bilal', 'dev'] }, by: 'dev', title: 'Taxi', payer: 'dev', at: '2026-10-22T11:40:00.000Z' },
+      { ...blank, id: 'e3', groupId: 'goa', title: 'Taxi', icon: 'taxi', date: '2026-10-22', ...owned('dev', 90000n), versions: [
+          { n: 1, total: 120000n, split: { method: 'equal', members: [ME, 'bilal', 'chitra', 'dev'] }, by: 'dev', title: 'Cab', payers: [{ memberId: 'dev', amount: 120000n }], at: '2026-10-22T08:10:00.000Z' },
+          { n: 2, total: 90000n, split: { method: 'equal', members: [ME, 'bilal', 'dev'] }, by: 'dev', title: 'Taxi', payers: [{ memberId: 'dev', amount: 90000n }], at: '2026-10-22T11:40:00.000Z' },
         ] },
-      { ...blank, id: 'e2', groupId: 'goa', title: 'Dinner at Thalassa', icon: 'food', date: '2026-10-21', ...owned('bilal'), versions: [{ n: 1, total: 240000n, split: { method: 'equal', members: all4 }, by: 'bilal' }] },
+      { ...blank, id: 'e2', groupId: 'goa', title: 'Dinner at Thalassa', icon: 'food', date: '2026-10-21', ...owned('bilal', 240000n), versions: [{ n: 1, total: 240000n, split: { method: 'equal', members: all4 }, by: 'bilal' }] },
       {
         ...blank,
         id: 'e1',
@@ -821,14 +905,14 @@ export function seed(): State {
         title: 'Hotel',
         icon: 'hotel',
         date: '2026-10-21',
-        ...owned(ME),
+        ...owned(ME, 660000n),
         versions: [{ n: 1, total: 660000n, split: nights, by: ME }],
         messages: [{ id: 'q1', by: 'bilal', kind: 'question', text: 'Breakfast included tha?', at: '2026-10-22T09:30:00.000Z', resolved: false }],
-        suggestions: [{ id: 's1', by: 'dev', total: 600000n, split: nights, reason: 'Discount code laga tha, final bill ₹6,000 aaya.', baseVersion: 1, status: 'open' }],
+        suggestions: [{ id: 's1', by: 'dev', total: 600000n, split: nights, payers: [{ memberId: ME, amount: 600000n }], reason: 'Discount code laga tha, final bill ₹6,000 aaya.', baseVersion: 1, status: 'open' }],
       },
-      { ...blank, id: 'f2', groupId: 'flat', title: 'Wi-Fi bill', icon: 'wifi', date: '2026-10-21', ...owned('rohan'), versions: [{ n: 1, total: 120000n, split: { method: 'equal', members: [ME, 'rohan', 'meera'] }, by: 'rohan' }] },
-      { ...blank, id: 'f1', groupId: 'flat', title: 'Groceries', icon: 'cart', date: '2026-10-18', ...owned('meera'), versions: [{ n: 1, total: 135000n, split: { method: 'equal', members: [ME, 'rohan', 'meera'] }, by: 'meera' }] },
-      { ...blank, id: 'l1', groupId: 'lunch', title: 'Team lunch', icon: 'food', date: '2026-10-10', ...owned(ME), versions: [{ n: 1, total: 300000n, split: { method: 'equal', members: [ME, 'kabir', 'isha', 'tara', 'neel', 'meera'] }, by: ME }] },
+      { ...blank, id: 'f2', groupId: 'flat', title: 'Wi-Fi bill', icon: 'wifi', date: '2026-10-21', ...owned('rohan', 120000n), versions: [{ n: 1, total: 120000n, split: { method: 'equal', members: [ME, 'rohan', 'meera'] }, by: 'rohan' }] },
+      { ...blank, id: 'f1', groupId: 'flat', title: 'Groceries', icon: 'cart', date: '2026-10-18', ...owned('meera', 135000n), versions: [{ n: 1, total: 135000n, split: { method: 'equal', members: [ME, 'rohan', 'meera'] }, by: 'meera' }] },
+      { ...blank, id: 'l1', groupId: 'lunch', title: 'Team lunch', icon: 'food', date: '2026-10-10', ...owned(ME, 300000n), versions: [{ n: 1, total: 300000n, split: { method: 'equal', members: [ME, 'kabir', 'isha', 'tara', 'neel', 'meera'] }, by: ME }] },
     ],
     payments: [
       { id: 'p1', groupId: 'goa', from: 'bilal', to: ME, amount: 30000n, via: 'upi', status: 'awaiting' },
